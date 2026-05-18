@@ -220,6 +220,16 @@ make -j
 # Text-prompted detection (SAM 3 only)
 ./sam3_image --model models/sam3-f16.ggml --image photo.jpg
 # → Type "cat" in the text field, click [Segment]
+
+# Batch over a folder of images (multi-view captures, COLMAP, etc.)
+./sam3_image --model models/sam3-f16.ggml \
+             --images-dir path/to/images \
+             --output-dir path/to/masks
+
+# Batch over a video — same UI flow as image folders
+./sam3_image --model models/sam3-f16.ggml \
+             --video clip.mp4 \
+             --output-dir path/to/masks
 ```
 
 **Controls:**
@@ -227,7 +237,20 @@ make -j
 - **Right-click**: add negative point
 - **Drag**: draw bounding box
 - **Text field + Segment**: detect all instances matching the text prompt (SAM 3 only)
-- **Export**: save masks as PNG
+- **Segment (text+pts)** *(SAM 3 only)*: hybrid path — runs PCS to locate the
+  object via text, then PVS with that box plus the positive/negative points
+  you placed. Useful when a pure text mask has small holes; refine with a few
+  clicks before propagating.
+- **Process Video** / **Process Images** *(when `--video` / `--images-dir`
+  is given)*: tracks the prompts you set on frame 0 across the whole sequence
+  and writes one mask per frame. Visual tracker is used whenever points/box
+  are present (including hybrid seeds); pure text falls back to the text
+  tracker. Output PNGs are written to `--output-dir`:
+    - **Image folder mode**: masks share the source image filename
+      (`images/00007.png` → `masks/00007.png`). Extra detections in the same
+      frame fall back to `<stem>_inst_NN.png`.
+    - **Video mode**: per-frame masks named `frame_NNNNN_inst_NN.png`.
+- **Export**: save masks as PNG (single-image mode)
 
 ### Video Tracking (Interactive GUI)
 

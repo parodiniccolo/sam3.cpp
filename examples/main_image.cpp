@@ -1,7 +1,7 @@
 // sam3_image — Interactive image segmentation example
 //
-// Usage: sam3_image --model <path.ggml> [--image <path>]
-//                   [--threads N] [--no-gpu]
+// Usage: sam3_image --model <path.ggml> [--image <path> | --video <path>]
+//                   [--output-dir <path>] [--threads N] [--no-gpu]
 //
 // Controls:
 //   Mode selector: Points / Box (PVS) / Exemplar (PCS)
@@ -11,6 +11,8 @@
 //   Type a text prompt and press [Segment] for PCS.
 //   [Clear] resets prompts and masks.
 //   [Export] saves masks as PNG files.
+//   [Process Video] (video mode only) tracks the seed prompt across every
+//   frame and writes per-frame mask PNGs to --output-dir.
 
 #include "sam3.h"
 
@@ -22,7 +24,11 @@
 #include <imgui_impl_sdl2.h>
 #include <imgui_impl_opengl3.h>
 
+#include <sys/stat.h>
+#include <dirent.h>
+
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -102,7 +108,13 @@ enum interaction_mode { MODE_POINTS, MODE_BOX_PVS, MODE_EXEMPLAR_PCS };
 
 // Deferred action — we set this to trigger segmentation on the *next* frame,
 // so the busy overlay has a chance to render first.
-enum pending_action { ACTION_NONE, ACTION_PCS, ACTION_PVS, ACTION_PVS_BOX };
+enum pending_action {
+    ACTION_NONE,
+    ACTION_PCS,
+    ACTION_PVS,
+    ACTION_PVS_BOX,
+    ACTION_HYBRID,   // PCS detects box from text → PVS refines with box + points
+};
 
 struct app_state {
     // Model
@@ -155,6 +167,28 @@ struct app_state {
 
     // Model type
     bool                visual_only = false;  // true for SAM2 / SAM3 visual-only
+
+    // Video (optional — when --video is supplied)
+    std::string         video_path;
+    std::string         output_dir = "masks_out";
+    sam3_video_info     video_info;
+    bool                video_loaded = false;
+
+    // Images directory (optional — when --images-dir is supplied).  Each
+    // image is segmented independently with the same prompts; no tracker.
+    std::string              images_dir;
+    std::vector<std::string> image_files;
+    bool                     images_loaded = false;
+
+    // Batch processing
+    sam3_tracker_ptr    tracker;
+    bool                tracker_is_text   = false;
+    bool                batch_active      = false;
+    bool                batch_is_images   = false;   // images-dir vs video batch
+    int                 batch_next_frame  = 0;       // also reused for image idx
+    int                 batch_total       = 0;
+    int                 batch_saved_masks = 0;
+    int                 batch_total_dets  = 0;
 };
 
 static GLuint upload_texture(const uint8_t* data, int w, int h, int ch, GLuint existing = 0) {
@@ -298,6 +332,67 @@ static void run_pvs_box(app_state& app) {
     build_overlay(app);
 }
 
+// Run PCS to find a bounding box for the text prompt, then PVS with that
+// box + the user's positive/negative points to produce a refined mask.
+// Stores the PCS-derived box into app.pvs_box so subsequent batch runs
+// reuse it when seeding the visual tracker.
+static void run_hybrid(app_state& app) {
+    if (!app.image_encoded) return;
+    if (app.visual_only) {
+        snprintf(app.status, sizeof(app.status),
+                 "Hybrid requires SAM 3 (no text on this model).");
+        return;
+    }
+    if (app.text_prompt[0] == '\0') {
+        snprintf(app.status, sizeof(app.status),
+                 "Type a text prompt before [Segment (text+pts)].");
+        return;
+    }
+
+    snprintf(app.status, sizeof(app.status), "Hybrid: detecting via text...");
+    app.busy = true;
+
+    sam3_pcs_params pcs;
+    pcs.text_prompt     = app.text_prompt;
+    pcs.pos_exemplars   = app.pos_exemplars;
+    pcs.neg_exemplars   = app.neg_exemplars;
+    pcs.score_threshold = app.score_threshold;
+    pcs.nms_threshold   = app.nms_threshold;
+
+    sam3_result det = sam3_segment_pcs(*app.state, *app.model, pcs);
+    if (det.detections.empty()) {
+        snprintf(app.status, sizeof(app.status),
+                 "Hybrid: no '%s' detected on this image.", app.text_prompt);
+        app.result = det;
+        app.busy = false;
+        build_overlay(app);
+        return;
+    }
+
+    int best = 0;
+    for (size_t i = 1; i < det.detections.size(); ++i) {
+        if (det.detections[i].score > det.detections[best].score) best = (int)i;
+    }
+    app.pvs_box     = det.detections[best].box;
+    app.has_pvs_box = true;
+
+    sam3_pvs_params pvs;
+    pvs.pos_points = app.pos_points;
+    pvs.neg_points = app.neg_points;
+    pvs.box        = app.pvs_box;
+    pvs.use_box    = true;
+    pvs.multimask  = app.multimask;
+
+    app.result = sam3_segment_pvs(*app.state, *app.model, pvs);
+    snprintf(app.status, sizeof(app.status),
+             "Hybrid: text->box (score %.2f) + %d pos / %d neg pts -> %d mask(s).",
+             det.detections[best].score,
+             (int)app.pos_points.size(), (int)app.neg_points.size(),
+             (int)app.result.detections.size());
+    app.busy = false;
+    build_overlay(app);
+}
+
 static void export_masks(const app_state& app) {
     for (size_t i = 0; i < app.result.detections.size(); ++i) {
         char path[256];
@@ -306,6 +401,431 @@ static void export_masks(const app_state& app) {
             fprintf(stderr, "Exported %s\n", path);
         }
     }
+}
+
+// ── Video helpers ────────────────────────────────────────────────────────────
+
+static bool ensure_dir(const std::string& path) {
+    if (path.empty()) return true;
+    struct stat st;
+    if (stat(path.c_str(), &st) == 0) return (st.st_mode & S_IFDIR) != 0;
+    return mkdir(path.c_str(), 0755) == 0;
+}
+
+// Replace the current image with a video frame and encode it.  Resets any
+// previous detection results so prompts re-run against the new frame.
+static void load_video_frame(app_state& app, int frame_index) {
+    app.image = sam3_decode_video_frame(app.video_path, frame_index);
+    if (app.image.data.empty()) {
+        snprintf(app.status, sizeof(app.status),
+                 "Failed to decode frame %d.", frame_index);
+        return;
+    }
+    app.tex_image = upload_texture(app.image.data.data(),
+                                    app.image.width, app.image.height, 3, app.tex_image);
+    app.image_encoded = false;
+    app.result = {};
+    if (sam3_encode_image(*app.state, *app.model, app.image)) {
+        app.image_encoded = true;
+    }
+    build_overlay(app);
+}
+
+static bool save_frame_masks(const app_state& app, int frame_index,
+                              const sam3_result& res, int& out_n_saved) {
+    out_n_saved = 0;
+    for (size_t i = 0; i < res.detections.size(); ++i) {
+        const auto& det = res.detections[i];
+        if (det.mask.data.empty()) continue;
+        char path[512];
+        snprintf(path, sizeof(path), "%s/frame_%05d_inst_%02d.png",
+                 app.output_dir.c_str(), frame_index, det.instance_id);
+        if (sam3_save_mask(det.mask, path)) ++out_n_saved;
+    }
+    return true;
+}
+
+// Set up the tracker, seed it from frame 0's prompts/result, and start the
+// batch loop.  Returns false if seeding fails.
+static bool start_batch_processing(app_state& app) {
+    if (!app.video_loaded) {
+        snprintf(app.status, sizeof(app.status), "No video loaded.");
+        return false;
+    }
+    if (!ensure_dir(app.output_dir)) {
+        snprintf(app.status, sizeof(app.status),
+                 "Failed to create output dir: %s", app.output_dir.c_str());
+        return false;
+    }
+
+    const bool has_text = !app.visual_only && app.text_prompt[0] != '\0';
+    const bool has_pvs  = !app.pos_points.empty() || !app.neg_points.empty() ||
+                          app.has_pvs_box;
+
+    if (!has_text && !has_pvs) {
+        snprintf(app.status, sizeof(app.status),
+                 "Set a text prompt or points/box on frame 0 first.");
+        return false;
+    }
+
+    // Always start fresh: rewind to frame 0 and re-encode it.
+    load_video_frame(app, 0);
+    if (!app.image_encoded) {
+        snprintf(app.status, sizeof(app.status),
+                 "Failed to encode frame 0 for tracking.");
+        return false;
+    }
+
+    app.tracker.reset();
+    app.batch_saved_masks = 0;
+    app.batch_total_dets  = 0;
+    app.batch_total       = app.video_info.n_frames;
+
+    // Prefer visual tracker whenever the user has PVS state (points or box),
+    // so hybrid seeds (text->box + points) propagate the refined mask.
+    if (has_pvs) {
+        // Visual tracker: register the user's PVS prompt (which may be a
+        // hybrid seed: PCS-derived box + user points) as instance 0.
+        sam3_visual_track_params vp;
+        app.tracker = sam3_create_visual_tracker(*app.model, vp);
+        if (!app.tracker) {
+            snprintf(app.status, sizeof(app.status),
+                     "Failed to create visual tracker.");
+            return false;
+        }
+        app.tracker_is_text = false;
+
+        sam3_pvs_params pvs;
+        pvs.pos_points = app.pos_points;
+        pvs.neg_points = app.neg_points;
+        if (app.has_pvs_box) {
+            pvs.box     = app.pvs_box;
+            pvs.use_box = true;
+        }
+        const int new_id = sam3_tracker_add_instance(
+            *app.tracker, *app.state, *app.model, pvs);
+        if (new_id < 0) {
+            app.tracker.reset();
+            snprintf(app.status, sizeof(app.status),
+                     "Failed to register instance on frame 0.");
+            return false;
+        }
+        // Save frame 0's mask immediately by re-running PVS on the encoded
+        // frame, then relabel each detection with the tracker's instance id
+        // so filenames stay consistent across frames.
+        sam3_result r0 = sam3_segment_pvs(*app.state, *app.model, pvs);
+        for (auto& det : r0.detections) det.instance_id = new_id;
+        int saved = 0;
+        save_frame_masks(app, 0, r0, saved);
+        app.batch_saved_masks += saved;
+        app.batch_total_dets  += (int)r0.detections.size();
+        app.batch_next_frame   = 1;
+    } else {
+        // Text-driven tracker re-detects per frame using the prompt.
+        sam3_video_params vp;
+        vp.text_prompt     = app.text_prompt;
+        vp.score_threshold = app.score_threshold;
+        vp.nms_threshold   = app.nms_threshold;
+        app.tracker = sam3_create_tracker(*app.model, vp);
+        if (!app.tracker) {
+            snprintf(app.status, sizeof(app.status),
+                     "Failed to create text tracker.");
+            return false;
+        }
+        app.tracker_is_text  = true;
+        // sam3_track_frame handles frame 0 itself — start the batch from 0.
+        app.batch_next_frame = 0;
+    }
+
+    app.batch_active = true;
+    app.busy         = true;
+    snprintf(app.status, sizeof(app.status),
+             "Processing frame %d / %d...", app.batch_next_frame, app.batch_total);
+    return true;
+}
+
+// Process exactly one frame.  Called from the main loop until the batch
+// completes, so the UI keeps painting between frames.
+static void process_next_frame(app_state& app) {
+    if (!app.batch_active) return;
+
+    const int fi = app.batch_next_frame;
+    if (fi >= app.batch_total) {
+        app.batch_active = false;
+        app.busy         = false;
+        snprintf(app.status, sizeof(app.status),
+                 "Done. %d frames, %d total detections, %d masks written to %s.",
+                 app.batch_total, app.batch_total_dets, app.batch_saved_masks,
+                 app.output_dir.c_str());
+        return;
+    }
+
+    sam3_image frame = sam3_decode_video_frame(app.video_path, fi);
+    if (frame.data.empty()) {
+        snprintf(app.status, sizeof(app.status),
+                 "Frame %d decode failed; skipping.", fi);
+        ++app.batch_next_frame;
+        return;
+    }
+
+    sam3_result res;
+    if (app.tracker_is_text) {
+        res = sam3_track_frame(*app.tracker, *app.state, *app.model, frame);
+    } else {
+        res = sam3_propagate_frame(*app.tracker, *app.state, *app.model, frame);
+    }
+
+    int saved = 0;
+    save_frame_masks(app, fi, res, saved);
+    app.batch_saved_masks += saved;
+    app.batch_total_dets  += (int)res.detections.size();
+
+    // Mirror the latest frame + result back into the canvas so the user sees
+    // tracking progress.  Reuse the existing display state.
+    app.image  = std::move(frame);
+    app.result = std::move(res);
+    app.tex_image = upload_texture(app.image.data.data(),
+                                    app.image.width, app.image.height, 3, app.tex_image);
+    app.image_encoded = false;  // tracker handles its own encoding state
+    build_overlay(app);
+
+    ++app.batch_next_frame;
+    snprintf(app.status, sizeof(app.status),
+             "Processing frame %d / %d (%d masks written)...",
+             app.batch_next_frame, app.batch_total, app.batch_saved_masks);
+}
+
+// ── Images-directory helpers ─────────────────────────────────────────────────
+
+static bool is_image_filename(const std::string& name) {
+    auto dot = name.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = name.substr(dot);
+    for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
+    return ext == ".png"  || ext == ".jpg" || ext == ".jpeg" ||
+           ext == ".bmp"  || ext == ".tga" || ext == ".gif";
+}
+
+static std::string stem_of(const std::string& path) {
+    std::string b = basename_of(path);
+    auto dot = b.find_last_of('.');
+    return (dot == std::string::npos) ? b : b.substr(0, dot);
+}
+
+static void list_images_in_dir(const std::string& dir,
+                                std::vector<std::string>& out) {
+    out.clear();
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    struct dirent* e;
+    while ((e = readdir(d)) != nullptr) {
+        std::string name = e->d_name;
+        if (name.empty() || name[0] == '.') continue;
+        if (!is_image_filename(name)) continue;
+        out.push_back(dir + "/" + name);
+    }
+    closedir(d);
+    std::sort(out.begin(), out.end());
+}
+
+// Load image `idx` from app.image_files into the canvas.  Same shape as
+// load_video_frame: replaces the current image and encodes it.
+static void load_image_from_dir(app_state& app, int idx) {
+    if (idx < 0 || idx >= (int)app.image_files.size()) return;
+    app.image = sam3_load_image(app.image_files[idx]);
+    if (app.image.data.empty()) {
+        snprintf(app.status, sizeof(app.status),
+                 "Failed to load %s", app.image_files[idx].c_str());
+        return;
+    }
+    app.tex_image = upload_texture(app.image.data.data(),
+                                    app.image.width, app.image.height, 3, app.tex_image);
+    app.image_encoded = false;
+    app.result = {};
+    if (sam3_encode_image(*app.state, *app.model, app.image)) {
+        app.image_encoded = true;
+    }
+    build_overlay(app);
+}
+
+// Write masks to disk using the original image's filename so output lines up
+// 1:1 with the source directory (COLMAP-style mask folder convention).  If a
+// frame somehow produces multiple instances, the highest-scoring mask wins
+// the source name and the rest fall back to <stem>_inst_NN.png.
+static int save_image_dir_masks(const app_state& app, const std::string& src_path,
+                                 const sam3_result& res) {
+    if (res.detections.empty()) return 0;
+
+    int best = 0;
+    for (size_t k = 1; k < res.detections.size(); ++k) {
+        if (res.detections[k].score > res.detections[best].score) best = (int)k;
+    }
+
+    int saved = 0;
+    const std::string src_name = basename_of(src_path);
+    const std::string stem     = stem_of(src_path);
+
+    for (size_t k = 0; k < res.detections.size(); ++k) {
+        const auto& det = res.detections[k];
+        if (det.mask.data.empty()) continue;
+        char path[1024];
+        if ((int)k == best) {
+            snprintf(path, sizeof(path), "%s/%s",
+                     app.output_dir.c_str(), src_name.c_str());
+        } else {
+            snprintf(path, sizeof(path), "%s/%s_inst_%02d.png",
+                     app.output_dir.c_str(), stem.c_str(), det.instance_id);
+        }
+        if (sam3_save_mask(det.mask, path)) ++saved;
+    }
+    return saved;
+}
+
+// Set up a tracker seeded from the prompts the user placed on image 0, then
+// run the batch across the rest of the directory (same propagation logic as
+// the video batch, just sourcing images from files instead of a decoder).
+static bool start_batch_processing_images(app_state& app) {
+    if (!app.images_loaded || app.image_files.empty()) {
+        snprintf(app.status, sizeof(app.status), "No images loaded.");
+        return false;
+    }
+    if (!ensure_dir(app.output_dir)) {
+        snprintf(app.status, sizeof(app.status),
+                 "Failed to create output dir: %s", app.output_dir.c_str());
+        return false;
+    }
+
+    const bool has_text = !app.visual_only && app.text_prompt[0] != '\0';
+    const bool has_pvs  = !app.pos_points.empty() || !app.neg_points.empty() ||
+                          app.has_pvs_box;
+    if (!has_text && !has_pvs) {
+        snprintf(app.status, sizeof(app.status),
+                 "Set a text prompt or points/box on image 0 first.");
+        return false;
+    }
+
+    // Rewind to image 0 and re-encode so the tracker starts from a known
+    // state.  load_image_from_dir calls sam3_encode_image internally.
+    load_image_from_dir(app, 0);
+    if (!app.image_encoded) {
+        snprintf(app.status, sizeof(app.status),
+                 "Failed to encode image 0 for tracking.");
+        return false;
+    }
+
+    app.tracker.reset();
+    app.batch_saved_masks = 0;
+    app.batch_total_dets  = 0;
+    app.batch_total       = (int)app.image_files.size();
+
+    // Prefer the visual tracker when PVS state is present (covers hybrid
+     // seeds: PCS-derived box + user points).  Pure-text falls through to
+     // the text tracker which re-detects each image.
+    if (has_pvs) {
+        sam3_visual_track_params vp;
+        app.tracker = sam3_create_visual_tracker(*app.model, vp);
+        if (!app.tracker) {
+            snprintf(app.status, sizeof(app.status),
+                     "Failed to create visual tracker.");
+            return false;
+        }
+        app.tracker_is_text = false;
+
+        sam3_pvs_params pvs;
+        pvs.pos_points = app.pos_points;
+        pvs.neg_points = app.neg_points;
+        if (app.has_pvs_box) {
+            pvs.box     = app.pvs_box;
+            pvs.use_box = true;
+        }
+        const int new_id = sam3_tracker_add_instance(
+            *app.tracker, *app.state, *app.model, pvs);
+        if (new_id < 0) {
+            app.tracker.reset();
+            snprintf(app.status, sizeof(app.status),
+                     "Failed to register instance on image 0.");
+            return false;
+        }
+
+        // Save image 0's mask via PVS so the user-visible result is on disk;
+        // relabel with the tracker's instance id so filenames stay consistent.
+        sam3_result r0 = sam3_segment_pvs(*app.state, *app.model, pvs);
+        for (auto& det : r0.detections) det.instance_id = new_id;
+        app.batch_saved_masks += save_image_dir_masks(app, app.image_files[0], r0);
+        app.batch_total_dets  += (int)r0.detections.size();
+        app.batch_next_frame   = 1;
+    } else {
+        sam3_video_params vp;
+        vp.text_prompt     = app.text_prompt;
+        vp.score_threshold = app.score_threshold;
+        vp.nms_threshold   = app.nms_threshold;
+        app.tracker = sam3_create_tracker(*app.model, vp);
+        if (!app.tracker) {
+            snprintf(app.status, sizeof(app.status),
+                     "Failed to create text tracker.");
+            return false;
+        }
+        app.tracker_is_text  = true;
+        // sam3_track_frame will handle image 0 itself.
+        app.batch_next_frame = 0;
+    }
+
+    app.batch_active    = true;
+    app.batch_is_images = true;
+    app.busy            = true;
+    snprintf(app.status, sizeof(app.status),
+             "Processing image %d / %d...", app.batch_next_frame, app.batch_total);
+    return true;
+}
+
+// Process one image per UI tick using the tracker that was seeded from
+// image 0.  Mirrors process_next_frame's logic but loads images from disk.
+static void process_next_image(app_state& app) {
+    if (!app.batch_active || !app.batch_is_images) return;
+
+    const int i = app.batch_next_frame;
+    if (i >= app.batch_total) {
+        app.batch_active    = false;
+        app.batch_is_images = false;
+        app.busy            = false;
+        snprintf(app.status, sizeof(app.status),
+                 "Done. %d images, %d total detections, %d masks written to %s.",
+                 app.batch_total, app.batch_total_dets, app.batch_saved_masks,
+                 app.output_dir.c_str());
+        return;
+    }
+
+    const std::string& src_path = app.image_files[i];
+
+    sam3_image img = sam3_load_image(src_path);
+    if (img.data.empty()) {
+        fprintf(stderr, "[skip] failed to load %s\n", src_path.c_str());
+        ++app.batch_next_frame;
+        return;
+    }
+
+    sam3_result res;
+    if (app.tracker_is_text) {
+        res = sam3_track_frame(*app.tracker, *app.state, *app.model, img);
+    } else {
+        res = sam3_propagate_frame(*app.tracker, *app.state, *app.model, img);
+    }
+
+    app.batch_saved_masks += save_image_dir_masks(app, src_path, res);
+    app.batch_total_dets  += (int)res.detections.size();
+
+    // Mirror back into the canvas so the user sees the tracked mask.
+    app.image  = std::move(img);
+    app.result = std::move(res);
+    app.tex_image = upload_texture(app.image.data.data(),
+                                    app.image.width, app.image.height, 3, app.tex_image);
+    app.image_encoded = false;  // tracker manages its own encoding state
+    build_overlay(app);
+
+    ++app.batch_next_frame;
+    snprintf(app.status, sizeof(app.status),
+             "Image %d / %d (%d masks written)...",
+             app.batch_next_frame, app.batch_total, app.batch_saved_masks);
 }
 
 // Convert screen position to image coordinates
@@ -354,7 +874,9 @@ int main(int argc, char** argv) {
     app.params.n_threads = 4;
     app.params.use_gpu   = true;
 
-    const char* image_path = nullptr;
+    const char* image_path  = nullptr;
+    const char* video_path  = nullptr;
+    const char* images_dir  = nullptr;
 
     // Parse args
     for (int i = 1; i < argc; ++i) {
@@ -362,20 +884,32 @@ int main(int argc, char** argv) {
             app.params.model_path = argv[++i];
         } else if (strcmp(argv[i], "--image") == 0 && i+1 < argc) {
             image_path = argv[++i];
+        } else if (strcmp(argv[i], "--video") == 0 && i+1 < argc) {
+            video_path = argv[++i];
+        } else if (strcmp(argv[i], "--images-dir") == 0 && i+1 < argc) {
+            images_dir = argv[++i];
+        } else if (strcmp(argv[i], "--output-dir") == 0 && i+1 < argc) {
+            app.output_dir = argv[++i];
         } else if (strcmp(argv[i], "--threads") == 0 && i+1 < argc) {
             app.params.n_threads = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--no-gpu") == 0) {
             app.params.use_gpu = false;
         } else if (strcmp(argv[i], "--help") == 0) {
             fprintf(stderr,
-                "Usage: %s --model <path.ggml> [--image <path>]\n"
-                "          [--threads N] [--no-gpu]\n", argv[0]);
+                "Usage: %s --model <path.ggml>\n"
+                "          [--image <path> | --video <path> | --images-dir <path>]\n"
+                "          [--output-dir <path>] [--threads N] [--no-gpu]\n", argv[0]);
             return 0;
         }
     }
 
     if (app.params.model_path.empty()) {
         fprintf(stderr, "Error: --model is required.\n");
+        return 1;
+    }
+    int src_count = (image_path ? 1 : 0) + (video_path ? 1 : 0) + (images_dir ? 1 : 0);
+    if (src_count > 1) {
+        fprintf(stderr, "Error: --image, --video, and --images-dir are mutually exclusive.\n");
         return 1;
     }
 
@@ -403,6 +937,10 @@ int main(int argc, char** argv) {
     std::string init_title = basename_of(app.params.model_path);
     if (image_path) {
         init_title = basename_of(image_path) + " \xe2\x80\x94 " + init_title;
+    } else if (video_path) {
+        init_title = basename_of(video_path) + " \xe2\x80\x94 " + init_title;
+    } else if (images_dir) {
+        init_title = basename_of(images_dir) + "/ \xe2\x80\x94 " + init_title;
     }
 
     SDL_Window* window = SDL_CreateWindow(
@@ -484,9 +1022,37 @@ int main(int argc, char** argv) {
         snprintf(app.status, sizeof(app.status), "Model loaded. Open an image or use --image.");
     }
 
-    // Load initial image if provided
+    // Load initial image / video / images-dir if provided
     if (image_path) {
         load_image(app, image_path);
+    } else if (video_path) {
+        app.video_path = video_path;
+        app.video_info = sam3_get_video_info(app.video_path);
+        if (app.video_info.n_frames > 0) {
+            app.video_loaded = true;
+            load_video_frame(app, 0);
+            snprintf(app.status, sizeof(app.status),
+                     "Video loaded: %d x %d, %d frames @ %.2f fps. "
+                     "Set prompts on frame 0, then [Process Video].",
+                     app.video_info.width, app.video_info.height,
+                     app.video_info.n_frames, app.video_info.fps);
+        } else {
+            snprintf(app.status, sizeof(app.status),
+                     "Failed to open video: %s", app.video_path.c_str());
+        }
+    } else if (images_dir) {
+        app.images_dir = images_dir;
+        list_images_in_dir(app.images_dir, app.image_files);
+        if (!app.image_files.empty()) {
+            app.images_loaded = true;
+            load_image_from_dir(app, 0);
+            snprintf(app.status, sizeof(app.status),
+                     "Loaded %d images from %s. Set prompts on image 0, then [Process Images].",
+                     (int)app.image_files.size(), app.images_dir.c_str());
+        } else {
+            snprintf(app.status, sizeof(app.status),
+                     "No images found in %s", app.images_dir.c_str());
+        }
     }
 
     // ── Main loop ────────────────────────────────────────────────────────────
@@ -519,7 +1085,18 @@ int main(int argc, char** argv) {
                 case ACTION_PCS:     run_pcs(app); break;
                 case ACTION_PVS:     run_pvs(app); break;
                 case ACTION_PVS_BOX: run_pvs_box(app); break;
+                case ACTION_HYBRID:  run_hybrid(app); break;
                 default: break;
+            }
+        }
+
+        // ── Process one batch frame per UI tick (keeps spinner alive) ────────
+
+        if (app.batch_active) {
+            if (app.batch_is_images) {
+                process_next_image(app);
+            } else {
+                process_next_frame(app);
             }
         }
 
@@ -556,6 +1133,12 @@ int main(int argc, char** argv) {
                 snprintf(app.status, sizeof(app.status), "Segmenting...");
             }
             ImGui::SameLine();
+            if (ImGui::Button("Segment (text+pts)") && app.image_encoded) {
+                app.busy = true;
+                app.pending = ACTION_HYBRID;
+                snprintf(app.status, sizeof(app.status), "Hybrid segmenting...");
+            }
+            ImGui::SameLine();
         }
         if (ImGui::Button("Clear")) {
             app.result = {};
@@ -571,6 +1154,30 @@ int main(int argc, char** argv) {
         ImGui::SameLine();
         if (ImGui::Button("Export masks")) {
             export_masks(app);
+        }
+        if (app.video_loaded) {
+            ImGui::SameLine();
+            ImGui::BeginDisabled(app.batch_active);
+            if (ImGui::Button("Process Video")) {
+                start_batch_processing(app);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f),
+                "Video: %d frames -> %s",
+                app.video_info.n_frames, app.output_dir.c_str());
+        }
+        if (app.images_loaded) {
+            ImGui::SameLine();
+            ImGui::BeginDisabled(app.batch_active);
+            if (ImGui::Button("Process Images")) {
+                start_batch_processing_images(app);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f),
+                "Images: %d -> %s",
+                (int)app.image_files.size(), app.output_dir.c_str());
         }
 
         // Mode selector
@@ -643,9 +1250,14 @@ int main(int argc, char** argv) {
                 if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
                     if (screen_to_image(app, mx, my, ix, iy)) {
                         app.neg_points.push_back({ix, iy});
-                        app.busy = true;
-                        app.pending = app.has_pvs_box ? ACTION_PVS_BOX : ACTION_PVS;
-                        snprintf(app.status, sizeof(app.status), "Segmenting...");
+                        if (app.mode == MODE_EXEMPLAR_PCS) {
+                            snprintf(app.status, sizeof(app.status),
+                                "Added neg point. Press [Segment (text+pts)] to refine.");
+                        } else {
+                            app.busy = true;
+                            app.pending = app.has_pvs_box ? ACTION_PVS_BOX : ACTION_PVS;
+                            snprintf(app.status, sizeof(app.status), "Segmenting...");
+                        }
                     }
                 }
             }
@@ -678,9 +1290,14 @@ int main(int argc, char** argv) {
                     } else {
                         // Click → positive point
                         app.pos_points.push_back({app.drag_x0, app.drag_y0});
-                        app.busy = true;
-                        app.pending = app.has_pvs_box ? ACTION_PVS_BOX : ACTION_PVS;
-                        snprintf(app.status, sizeof(app.status), "Segmenting...");
+                        if (app.mode == MODE_EXEMPLAR_PCS) {
+                            snprintf(app.status, sizeof(app.status),
+                                "Added pos point. Press [Segment (text+pts)] to refine.");
+                        } else {
+                            app.busy = true;
+                            app.pending = app.has_pvs_box ? ACTION_PVS_BOX : ACTION_PVS;
+                            snprintf(app.status, sizeof(app.status), "Segmenting...");
+                        }
                     }
                 }
                 app.dragging = false;
@@ -782,7 +1399,8 @@ int main(int argc, char** argv) {
                 "Drag: bounding box (PVS) | Left-click: +point | Right-click: -point");
         else if (!app.visual_only)
             ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f),
-                "Drag: exemplar box | Type text and press Segment");
+                "Drag: exemplar box | Left/Right click: +/- refinement points "
+                "| Type text + [Segment] (PCS) or [Segment (text+pts)] (hybrid)");
 
         ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "%s", app.status);
 
@@ -804,7 +1422,15 @@ int main(int argc, char** argv) {
         // ── Busy overlay (drawn on foreground, over everything) ──────────────
 
         if (app.busy) {
-            draw_busy_overlay("Segmenting...");
+            if (app.batch_active) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Processing %s %d / %d...",
+                         app.batch_is_images ? "image" : "frame",
+                         app.batch_next_frame, app.batch_total);
+                draw_busy_overlay(msg);
+            } else {
+                draw_busy_overlay("Segmenting...");
+            }
         }
 
         // ── Render ───────────────────────────────────────────────────────────
